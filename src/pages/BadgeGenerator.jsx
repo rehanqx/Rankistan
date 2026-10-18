@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { resolveBadgeApiUrl } from "../utils/groq.js";
+import { loadBoard } from "../utils/leaderboard-data";
 
 const STYLES = [
   { id: "flat", label: "Flat" },
@@ -93,6 +94,7 @@ export default function BadgeGenerator({
   const [style, setStyle] = useState("flat");
   const [fmt, setFmt] = useState("md");
   const [rank, setRank] = useState(null);
+  const [sharedBy, setSharedBy] = useState(1);
   const [avatarUrl, setAvatarUrl] = useState(null);
   const [lookupState, setLookupState] = useState("idle"); // idle | loading | found | notfound | error
   const inputRef = useRef(null);
@@ -107,7 +109,7 @@ export default function BadgeGenerator({
     onInitialUsernameConsumed?.();
   }, [initialUsername, onInitialUsernameConsumed]);
 
-  // Fetch data.json and find the user's rank whenever username changes.
+  // Load the board and find the user's rank whenever username changes.
   useEffect(() => {
     if (!displayUser) {
       setRank(null);
@@ -123,8 +125,7 @@ export default function BadgeGenerator({
       setAvatarUrl(null);
       try {
         if (!leaderboardRef.current) {
-          const res = await fetch("./data.json");
-          leaderboardRef.current = await res.json();
+          leaderboardRef.current = (await loadBoard()).payload;
         }
 
         const data = leaderboardRef.current;
@@ -133,6 +134,7 @@ export default function BadgeGenerator({
         );
         if (dev) {
           setRank(dev.rank);
+          setSharedBy((data.leaderboard || []).filter((d) => d.rank === dev.rank).length);
           setAvatarUrl(
             dev.avatar_url ||
               `https://github.com/${displayUser}.png?size=80`,
@@ -203,7 +205,9 @@ export default function BadgeGenerator({
                   </span>
                 )}
                 {lookupState === "found" && (
-                  <span className="text-tertiary">✓ Rank #{rank} found</span>
+                  <span className="text-tertiary">
+                    ✓ Rank #{rank} found{sharedBy > 1 ? `, tied with ${sharedBy - 1} ${sharedBy === 2 ? 'other' : 'others'}` : ''}
+                  </span>
                 )}
                 {lookupState === "notfound" && (
                   <span className="text-error">Not found in leaderboard</span>
@@ -309,7 +313,7 @@ export default function BadgeGenerator({
                   </span>
                 ) : lookupState === "error" ? (
                   <span className="font-mono text-xs text-error text-center px-2">
-                    Failed to load data.json
+                    Failed to load leaderboard data
                   </span>
                 ) : (
                   <img

@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { normalizeLocationForDisplay } from '../utils/location';
 import { resolveHeatmapApiUrl, resolveHeatmapDirectUrl } from '../utils/groq.js';
+import { loadDeveloperDetail } from '../utils/leaderboard-data';
 import ActivitySparkline from './ActivitySparkline';
+import RankHistoryPanel from './RankHistoryPanel';
+import { moveMarker } from '../utils/rank-history-text';
 
 const GitHubIcon = ({ size = 16 }) => (
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" width={size} height={size} aria-hidden="true">
@@ -61,29 +64,73 @@ function ContributionHeatmap({ username }) {
   );
 }
 
-export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summary, loadingSummaryUser, compareMode = false, isCompareSelected = false, onCompareSelect }) {
-  const [isExpanded, setIsExpanded] = useState(false);
-  
+export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summary, loadingSummaryUser, compareMode = false, isCompareSelected = false, onCompareSelect, sharedBy = 1, defaultExpanded = false }) {
+  // The developer page at /#login opens the card on arrival.
+  const [isExpanded, setIsExpanded] = useState(defaultExpanded);
+  // The list hands this card a board row: what the collapsed row shows. The
+  // bio, top repos and LinkedIn link come from the developer's own file,
+  // fetched on first expand. A full data.json row (the fallback) already has
+  // them.
+  const [detail, setDetail] = useState({ state: 'idle', row: null });
+  const hasFullRow = Boolean(dev) && Object.hasOwn(dev, 'top_repos');
+  const detailState = hasFullRow ? 'ready' : detail.state;
+  // Board fields win, so the open card agrees with the row that was clicked.
+  const full = detail.row ? { ...detail.row, ...dev } : dev;
+
   const tagsColors = [
     { bg: "bg-secondary-container/20", text: "text-on-secondary-container", border: "border-secondary-container/50" },
     { bg: "bg-[#001c38]", text: "text-[#a2c9ff]", border: "border-[#004882]" },
     { bg: "bg-[#002106]", text: "text-[#90fa97]", border: "border-[#00531b]" }
   ];
 
+  const loadDetail = () => {
+    if (detailState === 'loading' || detailState === 'ready') return;
+    setDetail({ state: 'loading', row: null });
+    loadDeveloperDetail(dev?.username).then(
+      ({ developer }) => setDetail({ state: 'ready', row: developer }),
+      () => setDetail({ state: 'failed', row: null })
+    );
+  };
+
+  useEffect(() => {
+    if (!defaultExpanded || hasFullRow || !dev?.username) return undefined;
+    let cancelled = false;
+    loadDeveloperDetail(dev.username).then(
+      ({ developer }) => !cancelled && setDetail({ state: 'ready', row: developer }),
+      () => !cancelled && setDetail({ state: 'failed', row: null })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [defaultExpanded, hasFullRow, dev?.username]);
+
   const toggleExpand = async () => {
     const wasCollapsed = !isExpanded;
     setIsExpanded(prev => !prev);
+    if (wasCollapsed) loadDetail();
     if (wasCollapsed && !summary) {
+      // The board row is enough here: the Worker takes only the username from
+      // the request and builds the prompt from its own copy of data.json.
       await onGenerateSummary(dev);
     }
   };
 
   const username = dev?.username || '';
+  const marker = moveMarker(dev?.move);
   const githubUrl = `https://github.com/${username}`;
   const avatar = dev?.avatar_url || dev?.avatar || `https://github.com/${username}.png?size=80`;
   const cleanLocation = normalizeLocationForDisplay(dev?.location);
-  const linkedinUrl = typeof dev?.linkedin_url === 'string' ? dev.linkedin_url.trim() : '';
+  const linkedinUrl = typeof full?.linkedin_url === 'string' ? full.linkedin_url.trim() : '';
   const hasLinkedin = linkedinUrl !== '';
+  // Never claim an absence the card has not checked: until the detail file
+  // answers, these say so rather than "No biography available."
+  const bioFallback = detailState === 'ready'
+    ? full.bio || "No biography available."
+    : detailState === 'failed' ? "Biography unavailable." : "Loading profile...";
+  const topRepos = detailState === 'ready' && Array.isArray(full.top_repos) ? full.top_repos : [];
+  const topReposEmpty = detailState === 'ready'
+    ? "No public repositories found."
+    : detailState === 'failed' ? "Repositories unavailable." : "Loading repositories...";
   
   return (
     <div className="border-b border-outline-variant">
@@ -107,8 +154,28 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
               )}
             </div>
           )}
-          <span className="font-mono text-2xl font-bold text-outline-variant group-hover:text-primary transition-colors">
-            {String(dev.rank).padStart(3, '0')}
+          <span
+            className="flex flex-col leading-none"
+            title={sharedBy > 1 ? `Rank ${dev.rank}, shared by ${sharedBy} developers with exactly the same score` : undefined}
+          >
+            <span className="font-mono text-2xl font-bold text-outline-variant group-hover:text-primary transition-colors">
+              {String(dev.rank).padStart(3, '0')}
+            </span>
+            {(sharedBy > 1 || marker) && (
+              // Rank History's marker: places moved since this time yesterday, or a first day or
+              // a return. Grey whichever way it went: most daily movement comes from other
+              // developers, so a fall is not shown as a failure.
+              <span className="mt-1 font-mono text-[10px] uppercase tracking-widest text-outline whitespace-nowrap">
+                {sharedBy > 1 ? 'Tied' : null}
+                {sharedBy > 1 && marker ? ' ' : null}
+                {marker ? (
+                  <>
+                    <span aria-hidden="true">{marker.text}</span>
+                    <span className="sr-only">{marker.label}</span>
+                  </>
+                ) : null}
+              </span>
+            )}
           </span>
         </div>
         <div className="col-span-full md:col-span-4 flex items-center gap-4 mb-4 md:mb-0">
@@ -140,7 +207,16 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
           </div>
           <div className="flex shrink-0 items-center gap-3 md:contents">
             <div className="whitespace-nowrap text-left font-mono font-bold text-tertiary tabular-nums md:col-span-1 md:flex md:justify-end md:text-right">
-              {dev.score?.toLocaleString() || 0}
+              {Number.isFinite(dev.score_shown) ? (
+                // The score to two decimals: the whole part and the hundredths from the same number,
+                // so 499.72 never reads as the rounded 500 followed by .72.
+                <span title={`${dev.score_shown.toFixed(2)} before rounding`}>
+                  {Math.trunc(dev.score_shown).toLocaleString()}
+                  <span className="text-[10px] font-normal text-outline/70">.{dev.score_shown.toFixed(2).split('.')[1]}</span>
+                </span>
+              ) : (
+                dev.score?.toLocaleString() || 0
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-2 justify-end md:col-span-1">
               <a
@@ -170,7 +246,7 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
               <div>
                 <h3 className="font-mono text-[10px] text-outline uppercase tracking-widest mb-4">Bio_Data</h3>
                 <p className="text-sm text-on-surface-variant leading-relaxed font-body">
-                  {loadingSummaryUser === username ? "Generating AI Summary..." : (summary && summary !== 'error') ? summary : dev.bio || "No biography available."}
+                  {loadingSummaryUser === username ? "Generating AI Summary..." : (summary && summary !== 'error') ? summary : bioFallback}
                 </p>
               </div>
               <div className="grid grid-cols-2 gap-4">
@@ -198,9 +274,9 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
                 <div className="flex flex-col">
                   <h3 className="font-mono text-[10px] text-outline uppercase tracking-widest mb-4">Top_Repos</h3>
                   <div className="flex-grow bg-surface border border-outline-variant p-3 overflow-y-auto h-[160px]">
-                    {Array.isArray(dev.top_repos) && dev.top_repos.length > 0 ? (
+                    {topRepos.length > 0 ? (
                       <ul className="text-xs text-on-surface-variant space-y-2">
-                        {dev.top_repos.map(r => (
+                        {topRepos.map(r => (
                           <li key={r.name} className="flex justify-between items-center border-b border-surface-container pb-1">
                             <a href={r.url} target="_blank" rel="noreferrer" className="text-primary hover:underline truncate font-mono mr-2">{r.name}</a>
                             <span className="text-tertiary text-[10px]">⭐ {r.stars}</span>
@@ -208,7 +284,7 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
                         ))}
                       </ul>
                     ) : (
-                      <div className="text-xs text-outline font-mono mt-4 text-center">No public repositories found.</div>
+                      <div className="text-xs text-outline font-mono mt-4 text-center">{topReposEmpty}</div>
                     )}
                   </div>
                 </div>
@@ -232,10 +308,12 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
                     type="button"
                     disabled
                     aria-disabled="true"
-                    title="This developer has not linked a LinkedIn profile on GitHub."
+                    title={detailState === 'ready'
+                      ? "This developer has not linked a LinkedIn profile on GitHub."
+                      : detailState === 'failed' ? "Profile details could not be loaded." : "Loading profile details."}
                     className="text-center bg-surface-container-high border border-outline-variant py-2.5 font-mono text-[10px] uppercase text-outline opacity-60 cursor-not-allowed"
                   >
-                    Contact Unavailable
+                    {detailState === 'loading' ? 'Loading Contact' : 'Contact Unavailable'}
                   </button>
                 )}
                 <button
@@ -253,7 +331,8 @@ export default function DevCard({ dev, onGenerateSummary, onGenerateBadge, summa
               Inside `md:col-span-8` it was two thirds of it. This is where #50
               put it, and the long shallow band is the point of the panel: 30
               days only read as a trend when they have the width to spread out. */}
-          <div className="mt-8">
+          <div className="mt-8 space-y-6">
+            <RankHistoryPanel username={username} />
             <ActivitySparkline username={username} />
           </div>
         </div>

@@ -1,5 +1,27 @@
-import { describe, it, expect } from 'vitest';
-import { rateLimitWaitMs, MAX_RATE_LIMIT_RETRIES } from './fetch-devs.js';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  rateLimitWaitMs,
+  MAX_RATE_LIMIT_RETRIES,
+  fetchDeveloperActivity,
+  fetchPakistaniDevelopers,
+  isLikelyFakeFromProfile,
+  SEARCH_BATCHES
+} from './fetch-devs.js';
+import { createSearchClient } from './discovery/graphql.js';
+import { parseShardQuery } from './discovery/partition.js';
+import {
+  fakeGraphql,
+  makePopulation,
+  matcher,
+  respond,
+  RATE_LIMIT
+} from './discovery/fake-search.js';
+
+// The batch most of these tests run, by its label in the current table.
+const BATCH16 = SEARCH_BATCHES[16].label;
 
 describe('rateLimitWaitMs', () => {
   const headers = (map = {}) => ({ get: (k) => map[k.toLowerCase()] ?? null });
@@ -33,5 +55,545 @@ describe('rateLimitWaitMs', () => {
 
   it('gives more than one retry before giving up', () => {
     expect(MAX_RATE_LIMIT_RETRIES).toBeGreaterThan(1);
+  });
+});
+
+const DAY = 86_400_000;
+const pushEvent = (daysAgo) => ({
+  type: 'PushEvent',
+  created_at: new Date(Date.now() - daysAgo * DAY).toISOString(),
+  repo: { name: 'someone/project' },
+  payload: {}
+});
+// 40 pushes, one a day: passes (>= 30 in 60 days, no gap over 30).
+const activeFeed = () => Array.from({ length: 40 }, (_, i) => pushEvent(i + 0.5));
+// 10 pushes: a complete feed that fails the contributions threshold.
+const quietFeed = () => Array.from({ length: 10 }, (_, i) => pushEvent(i + 0.5));
+
+describe('fetchDeveloperActivity', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  // A fake GitHub that records every request path.
+  function stubGitHub({ pages, location = '', profile = {} }) {
+    const seen = [];
+    vi.stubGlobal('fetch', async (url) => {
+      const path = String(url).replace('https://api.github.com', '');
+      seen.push(path);
+      let body;
+      let status = 200;
+      const eventsPage = /\/events\?.*page=(\d+)/.exec(path);
+      if (eventsPage) body = pages[Number(eventsPage[1]) - 1] ?? [];
+      else if (path.includes('/repos?')) body = [];
+      else if (path.includes('/social_accounts')) body = [];
+      else if (/^\/users\/[^/?]+$/.test(path)) {
+        body = {
+          login: 'dev',
+          created_at: '2020-01-01T00:00:00Z',
+          public_repos: 10,
+          followers: 5,
+          following: 1,
+          location,
+          ...profile
+        };
+      } else status = 404;
+      return {
+        ok: status === 200,
+        status,
+        headers: { get: () => null },
+        json: async () => body,
+        text: async () => JSON.stringify(body ?? {})
+      };
+    });
+    return seen;
+  }
+
+  it('reads the profile first, and stops there for a throwaway account', async () => {
+    const seen = stubGitHub({
+      pages: [activeFeed()],
+      profile: { created_at: new Date().toISOString() }
+    });
+    expect(await fetchDeveloperActivity('dev', 'token')).toBeNull();
+    expect(seen).toEqual(['/users/dev']);
+  });
+
+  it('builds the row the board shows, without a needless page 2', async () => {
+    const seen = stubGitHub({ pages: [activeFeed()] });
+    const result = await fetchDeveloperActivity('dev', 'token');
+    expect(result.username).toBe('dev');
+    // Context the board shows; the score reads none of it.
+    expect(result.events_30d).toBe(30);
+    expect(result).not.toHaveProperty('raw_events_60d');
+    expect(result).not.toHaveProperty('total_contributions_60d');
+    expect(seen.some((p) => p.includes('page=2'))).toBe(false);
+  });
+
+  it('still reads page 2 when page 1 is full', async () => {
+    const full = Array.from({ length: 100 }, (_, i) => pushEvent(i * 0.3));
+    const seen = stubGitHub({ pages: [full, quietFeed()] });
+    await fetchDeveloperActivity('dev', 'token');
+    expect(seen.some((p) => p.includes('page=2'))).toBe(true);
+  });
+
+  it('holds a registered developer to account age alone', async () => {
+    const bare = { public_repos: 0, followers: 0, following: 0 };
+    stubGitHub({ pages: [activeFeed()], profile: bare });
+    expect(await fetchDeveloperActivity('dev', 'token')).toBeNull();
+    expect((await fetchDeveloperActivity('dev', 'token', { registered: true }))?.username).toBe(
+      'dev'
+    );
+    const young = { created_at: new Date().toISOString() };
+    expect(isLikelyFakeFromProfile({ ...bare, ...young }, { registered: true })).toBe(true);
+  });
+
+  it('does not count a city-sourced developer whose location names a place abroad', async () => {
+    const seen = stubGitHub({ pages: [activeFeed()], location: 'Hyderabad, India' });
+    const result = await fetchDeveloperActivity('dev', 'token', { source: 'city' });
+    expect(result).toEqual({
+      locationRejected: true,
+      username: 'dev',
+      location: 'Hyderabad, India',
+      reason: 'found by a Pakistani city name, but the location also names "india"'
+    });
+    // Settled by the profile, before repos and social accounts are fetched.
+    expect(seen.some((p) => p.includes('/repos?') || p.includes('/social_accounts'))).toBe(false);
+  });
+
+  it('keeps a city-sourced developer in Pakistan and records how they were found', async () => {
+    stubGitHub({ pages: [activeFeed()], location: 'Lahore' });
+    const result = await fetchDeveloperActivity('dev', 'token', { source: 'city' });
+    expect(result.location).toBe('Lahore');
+    expect(result.discovery_source).toBe('city');
+  });
+
+  it('never re-checks a developer location:pakistan found', async () => {
+    stubGitHub({ pages: [activeFeed()], location: 'Pakistan · ex-India' });
+    const result = await fetchDeveloperActivity('dev', 'token', { source: 'pakistan' });
+    expect(result.discovery_source).toBe('pakistan');
+    expect(result.locationRejected).toBeUndefined();
+  });
+
+  it('records no source when it was not told one', async () => {
+    stubGitHub({ pages: [activeFeed()], location: 'Lahore' });
+    const result = await fetchDeveloperActivity('dev', 'token');
+    expect(Object.hasOwn(result, 'discovery_source')).toBe(false);
+  });
+
+  it('reports an unknown login as not found rather than ineligible', async () => {
+    // By login, a 404 may be a rename: the merge's two-miss rule decides.
+    vi.stubGlobal('fetch', async () => ({
+      ok: false,
+      status: 404,
+      headers: { get: () => null },
+      json: async () => ({}),
+      text: async () => '{}'
+    }));
+    expect(await fetchDeveloperActivity('gone', 'token')).toBeNull();
+  });
+});
+
+describe('fetchPakistaniDevelopers discovery', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('fetches only the candidates of complete leaves, and names the leaf that was not', async () => {
+    const batchIndex = 16;
+    const { root } = parseShardQuery(SEARCH_BATCHES[batchIndex].q);
+    // Small, because every candidate costs a paced REST call below.
+    const people = makePopulation({ n: 12, from: root.from, to: root.to, seed: 3 });
+    // One developer comes back null in every listing that includes them. Discovery corners them
+    // in a small leaf, and only that leaf goes unlisted.
+    const broken = people[5].id;
+    const fake = fakeGraphql(people, {
+      onList: ({ body }) => {
+        const nodes = body.data.search.nodes;
+        body.data.search.nodes = nodes.map((n) => (n.databaseId === broken ? null : n));
+        return null;
+      }
+    });
+    const searchClient = createSearchClient({
+      token: 't',
+      fetchImpl: fake.fetchImpl,
+      sleep: async () => {},
+      minIntervalMs: 0,
+      log: { warn() {} }
+    });
+
+    // The gate is handed every candidate discovery listed, and turns them all away, so nobody's
+    // profile is fetched.
+    const fetched = [];
+    const gate = async (candidates) => {
+      fetched.push(...candidates.map((c) => c.login.toLowerCase()));
+      return { passed: new Map(), screenedOut: candidates.map((c) => c.login), complete: true };
+    };
+    vi.stubGlobal('fetch', async () => {
+      throw new Error('no profile should be fetched');
+    });
+    const warnings = [];
+    vi.spyOn(console, 'warn').mockImplementation((line) => warnings.push(String(line)));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rankistan-discovery-'));
+    const result = await fetchPakistaniDevelopers({
+      token: 't',
+      repoRoot,
+      batchIndex,
+      searchClient,
+      gate
+    });
+
+    // The warning names the leaf, and that leaf is exactly who was not evaluated.
+    const named = warnings
+      .map((line) =>
+        new RegExp(`^::warning title=Discovery::${BATCH16}: leaf (\\S+ \\S+) is incomplete`).exec(
+          line
+        )
+      )
+      .filter(Boolean);
+    expect(named).toHaveLength(1);
+    const failedLeaf = `location:pakistan type:user repos:>3 ${named[0][1]}`;
+    const unlisted = new Set(people.filter(matcher(failedLeaf)).map((u) => u.login.toLowerCase()));
+    expect(unlisted.has(people[5].login.toLowerCase())).toBe(true);
+    expect(unlisted.size).toBeLessThan(people.length);
+    expect(fetched.filter((login) => unlisted.has(login))).toEqual([]);
+    expect(fetched.length + unlisted.size).toBe(people.length);
+    expect(result.screenedOut).toHaveLength(fetched.length);
+    expect(result.discoveryComplete).toBe(false);
+  });
+
+  it('fails the run when nobody in a batch lists completely', async () => {
+    const { root } = parseShardQuery(SEARCH_BATCHES[16].q);
+    const people = makePopulation({ n: 10, from: root.from, to: root.to, seed: 9 });
+    const fake = fakeGraphql(people, {
+      onList: ({ body }) => {
+        body.data.search.nodes = body.data.search.nodes.map(() => null);
+        return null;
+      }
+    });
+    const searchClient = createSearchClient({
+      token: 't',
+      fetchImpl: fake.fetchImpl,
+      sleep: async () => {},
+      minIntervalMs: 0,
+      log: { warn() {} }
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await expect(
+      fetchPakistaniDevelopers({
+        token: 't',
+        repoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'rankistan-discovery-')),
+        batchIndex: 16,
+        searchClient
+      })
+    ).rejects.toThrow(/listed none of its 10 developers completely/);
+  });
+});
+
+describe('fetchPakistaniDevelopers with the city twin', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const batchIndex = 16;
+  const { root } = parseShardQuery(SEARCH_BATCHES[batchIndex].q);
+  const isTwin = (q) => q.includes('-location:pakistan');
+
+  function searchFor(people, hooks) {
+    const fake = fakeGraphql(people, hooks);
+    return createSearchClient({
+      token: 't',
+      fetchImpl: fake.fetchImpl,
+      sleep: async () => {},
+      minIntervalMs: 0,
+      log: { warn() {} }
+    });
+  }
+
+  // A REST GitHub over the same people: every feed passes the screen, and the profile reports
+  // the person's location as it is at fetch time.
+  function stubRest(people) {
+    const byLogin = new Map(people.map((u) => [u.login.toLowerCase(), u]));
+    const requested = [];
+    vi.stubGlobal('fetch', async (url) => {
+      const [, login, rest = ''] = /^\/users\/([^/?]+)(.*)$/.exec(
+        String(url).replace('https://api.github.com', '')
+      );
+      const person = byLogin.get(login.toLowerCase());
+      let body = [];
+      if (rest.startsWith('/events')) {
+        requested.push(login);
+        body = activeFeed();
+      } else if (rest === '') {
+        body = {
+          login: person.login,
+          location: person.location,
+          created_at: '2020-01-01T00:00:00Z',
+          public_repos: 10,
+          followers: 5,
+          following: 1
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => body,
+        text: async () => JSON.stringify(body)
+      };
+    });
+    return requested;
+  }
+
+  function quietConsole() {
+    const warnings = [];
+    const logs = [];
+    vi.spyOn(console, 'warn').mockImplementation((line) => warnings.push(String(line)));
+    vi.spyOn(console, 'log').mockImplementation((line) => logs.push(String(line)));
+    return { warnings, logs };
+  }
+
+  const run = (searchClient) =>
+    fetchPakistaniDevelopers({
+      token: 't',
+      repoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'rankistan-discovery-')),
+      batchIndex,
+      searchClient
+    });
+
+  const where = ['Pakistan', 'Lahore', 'Karachi, Sindh', 'Lahore, India', 'Berlin'];
+  const people = () =>
+    makePopulation({
+      n: 10,
+      from: root.from,
+      to: root.to,
+      seed: 21,
+      location: (_, i) => where[i % where.length]
+    });
+  const source = (result) =>
+    Object.fromEntries(result.developers.map((d) => [d.username, d.discovery_source]));
+
+  it('unites both searches by databaseId and records which one found each developer', async () => {
+    const population = people();
+    // This developer drops "Pakistan" from their location between the two searches, so both
+    // list them: they count once, as the main query found them.
+    const moved = population[0];
+    const fake = {
+      onCount: ({ queries }) => {
+        if (queries.some(isTwin)) moved.location = 'Lahore';
+        return null;
+      }
+    };
+    const requested = stubRest(population);
+    const { logs } = quietConsole();
+
+    const result = await run(searchFor(population, fake));
+
+    expect(result.discoveryComplete).toBe(true);
+    expect(requested).toHaveLength(new Set(requested.map((l) => l.toLowerCase())).size);
+    const expected = {};
+    population.forEach((u, i) => {
+      const at = where[i % where.length];
+      if (at === 'Pakistan') expected[u.login] = 'pakistan';
+      if (at === 'Lahore' || at === 'Karachi, Sindh') expected[u.login] = 'city';
+    });
+    expect(source(result)).toEqual(expected);
+    expect(logs.some((line) => /1 city candidate\(s\) were also listed/.test(line))).toBe(true);
+
+    // Found by "Lahore", then ruled out on the location the profile gives.
+    const abroad = population.filter((u) => u.location === 'Lahore, India');
+    expect(result.locationRejected.map((r) => r.username.toLowerCase()).sort()).toEqual(
+      abroad.map((u) => u.login.toLowerCase()).sort()
+    );
+    expect(result.locationRejected[0].reason).toMatch(/also names "india"/);
+    expect(logs.some((line) => /^Not counting .*also names "india"/.test(line))).toBe(true);
+    // Berlin matches neither search and is never fetched.
+    const berlin = new Set(population.filter((u) => u.location === 'Berlin').map((u) => u.login));
+    expect(requested.some((login) => berlin.has(login))).toBe(false);
+  });
+
+  it('reports discovery incomplete when only the city twin is', async () => {
+    const population = people();
+    const hidden = population.find((u) => u.location === 'Lahore').id;
+    const fake = {
+      onList: ({ q, body }) => {
+        if (!isTwin(q)) return null;
+        body.data.search.nodes = body.data.search.nodes.map((n) =>
+          n?.databaseId === hidden ? null : n
+        );
+        return null;
+      }
+    };
+    stubRest(population);
+    const { warnings } = quietConsole();
+
+    const result = await run(searchFor(population, fake));
+
+    expect(result.discoveryComplete).toBe(false);
+    expect(
+      warnings.some((line) => new RegExp(`${BATCH16} cities: leaf .* is incomplete`).test(line))
+    ).toBe(true);
+    // The main query's developers are all measured all the same.
+    const main = population.filter((u) => u.location === 'Pakistan').map((u) => u.login);
+    expect(result.developers.map((d) => d.username)).toEqual(expect.arrayContaining(main));
+  });
+
+  it('publishes the batch from the main query when the twin cannot be counted at all', async () => {
+    const population = people();
+    const fake = {
+      onCount: ({ queries }) =>
+        queries.some(isTwin) ? respond(502, '<html>Bad gateway</html>') : null
+    };
+    stubRest(population);
+    const { warnings } = quietConsole();
+
+    const result = await run(searchFor(population, fake));
+
+    expect(result.discoveryComplete).toBe(false);
+    expect(
+      warnings.some((line) =>
+        new RegExp(`^::warning title=Discovery::${BATCH16} cities: could not be measured`).test(
+          line
+        )
+      )
+    ).toBe(true);
+    expect(Object.values(source(result))).toEqual(
+      population.filter((u) => u.location === 'Pakistan').map(() => 'pakistan')
+    );
+  });
+
+  it('still fails the run when the main query cannot be counted', async () => {
+    const population = people();
+    const fake = {
+      onCount: ({ queries }) =>
+        queries.some(isTwin) ? null : respond(502, '<html>Bad gateway</html>')
+    };
+    stubRest(population);
+    quietConsole();
+    await expect(run(searchFor(population, fake))).rejects.toThrow(
+      new RegExp(`Discovery failed for batch "${BATCH16}"`)
+    );
+  });
+});
+
+describe('fetchPakistaniDevelopers registration and opt-out', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('fetches registered developers in its own range only, and never an opted-out one', async () => {
+    const batchIndex = 16;
+    const { root } = parseShardQuery(SEARCH_BATCHES[batchIndex].q);
+    const inRange = new Date((root.from + 86_400) * 1000).toISOString();
+    const people = makePopulation({ n: 3, from: root.from, to: root.to, seed: 5 });
+    const quitter = people[0];
+
+    // Registered accounts, resolved by node id: two created in this batch's range (one with too
+    // few repositories for its search), one created in batch 5's.
+    const accounts = {
+      U_in: { id: 900001, login: 'RegIn', createdAt: inRange, repos: 9 },
+      U_low: { id: 900003, login: 'RegLow', createdAt: inRange, repos: 3 },
+      U_out: { id: 900002, login: 'RegOut', createdAt: '2019-01-15T00:00:00Z', repos: 9 }
+    };
+    const fake = fakeGraphql(people);
+    const resolving = async (url, init) => {
+      const { query, variables } = JSON.parse(init.body);
+      if (!query.includes('nodes(ids: $ids)')) return fake.fetchImpl(url, init);
+      const nodes = variables.ids.map((nodeId) => {
+        const a = accounts[nodeId];
+        return { __typename: 'User', databaseId: a.id, login: a.login, createdAt: a.createdAt };
+      });
+      return respond(200, { data: { rateLimit: RATE_LIMIT, nodes } });
+    };
+    const searchClient = createSearchClient({
+      token: 't',
+      fetchImpl: resolving,
+      sleep: async () => {},
+      minIntervalMs: 0,
+      log: { warn() {} }
+    });
+
+    // The gate passes the registered developers and turns away everyone search found, as their
+    // contributions would.
+    const byLogin = Object.fromEntries(
+      Object.values(accounts).map((a) => [a.login.toLowerCase(), a])
+    );
+    const fetched = [];
+    const gated = [];
+    vi.stubGlobal('fetch', async (url) => {
+      const route = String(url).replace('https://api.github.com', '');
+      const login = /^\/users\/([^/?]+)/.exec(route)[1].toLowerCase();
+      const account = byLogin[login];
+      let body = [];
+      if (route.includes('/events?')) {
+        fetched.push(login);
+        body = account ? activeFeed() : [];
+      } else if (/^\/users\/[^/?]+$/.test(route)) {
+        body = {
+          id: account.id,
+          login: account.login,
+          avatar_url: `https://avatars.githubusercontent.com/u/${account.id}?v=4`,
+          created_at: account.createdAt,
+          public_repos: account.repos,
+          followers: 5,
+          following: 1
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => body,
+        text: async () => JSON.stringify(body)
+      };
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await fetchPakistaniDevelopers({
+      token: 't',
+      repoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'rankistan-registry-')),
+      batchIndex,
+      searchClient,
+      gate: async (candidates) => {
+        gated.push(...candidates.map((c) => c.login.toLowerCase()));
+        const isRegistered = (c) => Object.values(accounts).some((a) => a.id === c.id);
+        return {
+          passed: new Map(
+            candidates.filter(isRegistered).map((c) => [c.login.toLowerCase(), null])
+          ),
+          screenedOut: candidates.filter((c) => !isRegistered(c)).map((c) => c.login),
+          complete: true
+        };
+      },
+      registry: {
+        registered: Object.entries(accounts).map(([nodeId, a], i) => ({
+          id: a.id,
+          nodeId,
+          login: `old-${a.login}`,
+          issueNumber: i + 1,
+          at: '2026-10-01T00:00:00Z'
+        })),
+        optedOut: new Set([quitter.id]),
+        complete: true
+      }
+    });
+
+    // Under their current login, from GraphQL; the out-of-range account and the opt-out never
+    // reach the gate.
+    expect(gated.sort()).toEqual(
+      [...people.slice(1).map((p) => p.login.toLowerCase()), 'regin', 'reglow'].sort()
+    );
+    expect(fetched.sort()).toEqual(['regin', 'reglow']);
+    expect(result.discoveryComplete).toBe(true);
+    // Registration is not held to search's repository and follower qualifiers: RegLow is in.
+    expect(result.developers.map((d) => [d.username, d.github_id, d.discovery_source])).toEqual([
+      ['RegIn', 900001, 'registered'],
+      ['RegLow', 900003, 'registered']
+    ]);
   });
 });

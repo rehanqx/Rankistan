@@ -3,19 +3,14 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const STRIP_FIELDS = new Set([
-  'total_contributions_60d',
-  'longest_gap_days',
-  'raw_events_60d',
-  'repos_active_7d',
-  'following',
-  'age_penalty_applied',
-  'event_counts_30d'
-]);
+const STRIP_FIELDS = new Set(['repos_active_7d', 'following', 'gate']);
 
-const OUTPUT_FIELDS = [
+export const OUTPUT_FIELDS = [
   'rank',
   'username',
+  // The account id. Logins change and can be reclaimed by someone else; opt-outs
+  // (scripts/registry.js) match on this.
+  'github_id',
   'name',
   'avatar_url',
   'bio',
@@ -32,7 +27,24 @@ const OUTPUT_FIELDS = [
   'linkedin_url',
   'tags',
   'score',
-  'batch_index'
+  // Enough to recompute `score` without the measurement (src/model/score.js,
+  // recomputePublished) and to order the board without the rounding:
+  // `score_exact` is the unrounded score, `score_parts` the three parts it is
+  // the weighted sum of, and `scored_at` when its measurement was taken.
+  'score_exact',
+  'score_parts',
+  'model_version',
+  'scored_at',
+  'batch_index',
+  // How discovery found the developer: `pakistan` (their location says so),
+  // `city` (it names a Pakistani city and not the country; see
+  // scripts/discovery/locations.js) or `registered`. Context only: nothing
+  // scores it, and a row measured before it existed has none.
+  'discovery_source',
+  // The measurement the score is computed from (scripts/measure/contributions.js), so every run
+  // can score the whole board again from the state alone. split-data.js keeps it out of every
+  // file the browser reads, and publishes the evidence derived from it in dev/<login>.json.
+  'contributions'
 ];
 
 export function hasValidRankAndScore(entry) {

@@ -9,23 +9,23 @@ import Evolution from './pages/Evolution';
 import BadgeGenerator from './pages/BadgeGenerator';
 import Register from './pages/Register';
 import Digest from './pages/Digest';
+import Developer from './pages/Developer';
+import { loginFromHash, pathForTab, tabFromPath } from './utils/route';
 
-const VALID_TABS = ['leaderboard', 'register', 'digest', 'map', 'about', 'evolution', 'badge'];
-const TAB_STORAGE_KEY = 'rankistan_active_tab';
-
+// The tab comes from the URL path (src/utils/route.js). Anything else - `/`, a campaign landing -
+// shows the leaderboard. On the leaderboard's path, `/#username` is a developer's page: the link
+// every README badge carries.
 function getInitialTab() {
   try {
-    // A deep-link hash (e.g. #username from a shared or badge link) should land on
-    // the leaderboard, so it takes precedence over any persisted tab.
-    if (window.location.hash.slice(1)) return 'leaderboard';
-    const saved = localStorage.getItem(TAB_STORAGE_KEY);
-    if (saved && VALID_TABS.includes(saved)) return saved;
-  } catch { /* ignore storage/access errors */ }
-  return 'leaderboard';
+    return tabFromPath(window.location.pathname) || 'leaderboard';
+  } catch {
+    return 'leaderboard';
+  }
 }
 
 function App() {
   const [activeTab, setActiveTab] = useState(getInitialTab);
+  const [developer, setDeveloper] = useState(() => loginFromHash(window.location.hash));
   const [searchTerm, setSearchTerm] = useState('');
   const [badgePrefillUsername, setBadgePrefillUsername] = useState('');
 
@@ -40,23 +40,46 @@ function App() {
       evolution: 'Rankistan | Evolution',
       badge: 'Rankistan | Badge Generator',
     };
-    document.title = titles[activeTab] || 'Rankistan';
-  }, [activeTab]);
+    document.title =
+      activeTab === 'leaderboard' && developer
+        ? `Rankistan | ${developer}`
+        : titles[activeTab] || 'Rankistan';
+  }, [activeTab, developer]);
 
-  // Persist the active tab so a page reload restores it (#32)
+  // The URL holds the tab, so a reload restores it (#32) and the back button moves between tabs.
+  // Tabs go through history.pushState, which is what Cloudflare Web Analytics counts as a page view
+  // in a single-page app; a hash change would not be counted.
+  const goToTab = useCallback((tab) => {
+    setActiveTab(tab);
+    setDeveloper(null);
+    const path = pathForTab(tab);
+    if (window.location.pathname !== path || window.location.hash) {
+      window.history.pushState(null, '', path);
+    }
+  }, []);
+
   React.useEffect(() => {
-    try { localStorage.setItem(TAB_STORAGE_KEY, activeTab); } catch { /* ignore */ }
-  }, [activeTab]);
+    const onPopState = () => {
+      setActiveTab(tabFromPath(window.location.pathname) || 'leaderboard');
+      setDeveloper(loginFromHash(window.location.hash));
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onPopState);
+    };
+  }, []);
 
   const handleChangeTab = useCallback((tab) => {
-    setActiveTab(tab);
-  }, []);
+    goToTab(tab);
+  }, [goToTab]);
 
   const handleNavigateToBadge = useCallback((username) => {
     setBadgePrefillUsername(String(username || '').trim());
-    setActiveTab('badge');
+    goToTab('badge');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [goToTab]);
 
   const handleBadgePrefillConsumed = useCallback(() => {
     setBadgePrefillUsername('');
@@ -66,7 +89,10 @@ function App() {
     <>
       <Header activeTab={activeTab} onChangeTab={handleChangeTab} searchTerm={searchTerm} onSearchChange={setSearchTerm} />
       <div className={`pb-[calc(4.25rem+env(safe-area-inset-bottom,0px))] ${activeTab === 'leaderboard' ? 'xl:pb-0' : 'lg:pb-0'}`}>
-        {activeTab === 'leaderboard' && <Leaderboard searchTerm={searchTerm} onSearchChange={setSearchTerm} onChangeTab={handleChangeTab} onNavigateToBadge={handleNavigateToBadge} />}
+        {activeTab === 'leaderboard' && developer && (
+          <Developer login={developer} onBack={() => goToTab('leaderboard')} />
+        )}
+        {activeTab === 'leaderboard' && !developer && <Leaderboard searchTerm={searchTerm} onSearchChange={setSearchTerm} onChangeTab={handleChangeTab} onNavigateToBadge={handleNavigateToBadge} />}
         {activeTab === 'register' && <Register onChangeTab={handleChangeTab} />}
         {activeTab === 'digest' && <Digest onChangeTab={handleChangeTab} />}
         {activeTab === 'map' && <DevMap />}

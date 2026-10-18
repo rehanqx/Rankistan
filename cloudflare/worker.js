@@ -1,6 +1,11 @@
 // The Durable Object class must be exported from the Worker entrypoint for
 // wrangler to bind it.
 export { RateLimiter } from './rate-limiter.js';
+export { PreviewCache } from './score-preview.js';
+import { handleScorePreviewRequest } from './score-preview.js';
+import { dispatchScheduledWorkflows } from './scheduled.js';
+import { handleHealthRequest } from './health.js';
+import { RATE_LIMIT_MAX_REQUESTS, GITHUB_USERNAME_RE } from './limits.js';
 
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL = 'openai/gpt-oss-120b';
@@ -12,7 +17,6 @@ const GROQ_TIMEOUT_MS = 25000;
 const MIN_SUMMARY_LENGTH = 30;
 const MAX_SUMMARY_LENGTH = 400;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = 20;
 const RATE_LIMIT_MAX_TRACKED_IPS = 10000;
 
 const REFUSAL_PREFIXES = ["i'm sorry", 'i cannot', 'as an ai'];
@@ -273,6 +277,23 @@ async function isRateLimited(request, env) {
   }
 }
 
+// A named counter with its own limit, on the same Durable Object: `preview:ip` is per client IP,
+// any other name is one counter for everyone. Fails closed, as isRateLimited does.
+async function isLimitedBy(request, env, name, { max, windowMs }) {
+  const namespace = env?.RATE_LIMITER;
+  if (!namespace || typeof namespace.idFromName !== 'function') return true;
+  const id = name.endsWith(':ip') ? `${name}:${getClientIp(request)}` : name;
+  try {
+    const stub = namespace.get(namespace.idFromName(id));
+    const response = await stub.fetch(`https://rate-limiter/check?max=${max}&window=${windowMs}`);
+    const { allowed } = await response.json();
+    return allowed !== true;
+  } catch (error) {
+    console.error(`RATE_LIMITER unavailable for ${id}; rejecting. ${error.message}`);
+    return true;
+  }
+}
+
 function isRateLimitedInIsolate(ip) {
   const now = Date.now();
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
@@ -349,9 +370,14 @@ async function loadLeaderboardIndex() {
   }
 
   const index = new Map();
+  const perRank = new Map();
+  for (const entry of data.leaderboard) {
+    perRank.set(entry?.rank, (perRank.get(entry?.rank) || 0) + 1);
+  }
   for (const entry of data.leaderboard) {
     const login = String(entry?.username || '').toLowerCase();
-    if (login) index.set(login, entry);
+    // Equal scores share a rank: the badge says so rather than claim an order the score does not have.
+    if (login) index.set(login, { ...entry, shared_by: perRank.get(entry?.rank) || 1 });
   }
 
   leaderboardIndex = index;
@@ -475,7 +501,6 @@ async function callGroqWithKeyFallback(dev, apiKeys) {
 const HEATMAP_UPSTREAM = 'https://ghchart.rshah.org';
 const HEATMAP_COLOR = '50b85e';
 const HEATMAP_CACHE_SECONDS = 3600;
-const GITHUB_USERNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
 
 // ghchart's ramp runs the wrong way for a dark page: an empty day is `#EEEEEE`,
 // the brightest thing in the panel, and activity gets *darker* as it rises
@@ -668,7 +693,7 @@ async function handleBadgeRequest(request, env) {
     return new Response(JSON.stringify({
       schemaVersion: 1,
       label: `Rankistan @${dev.username}`,
-      message: `rank #${dev.rank}`,
+      message: dev.shared_by > 1 ? `rank #${dev.rank} (tied)` : `rank #${dev.rank}`,
       color: '1a7f4e',
       labelColor: '0f6e56',
       namedLogo: 'github',
@@ -687,6 +712,12 @@ async function handleBadgeRequest(request, env) {
 }
 
 export default {
+  // The crons in wrangler.toml: the pipeline at :00, the backup trigger and the watchdog at :35.
+  // GitHub's own scheduler has not fired in this repository since April (see scheduled.js).
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(dispatchScheduledWorkflows(env, { cron: controller.cron }));
+  },
+
   async fetch(request, env) {
     const corsOrigin = resolveCorsOrigin(request, env);
     const url = new URL(request.url);
@@ -701,6 +732,18 @@ export default {
 
     if (url.pathname.startsWith('/api/heatmap/')) {
       return handleHeatmapRequest(request, env);
+    }
+
+    if (url.pathname === '/api/health') {
+      return handleHealthRequest();
+    }
+
+    if (url.pathname.startsWith('/api/score-preview/')) {
+      return handleScorePreviewRequest(request, env, {
+        jsonResponse,
+        corsOrigin,
+        isLimited: (name, limit) => isLimitedBy(request, env, name, limit)
+      });
     }
 
     if (url.pathname !== '/api/dev-summary') {
@@ -768,9 +811,9 @@ export default {
   }
 };
 
-// Exported for unit tests only. The Workers runtime uses the default export as
-// its entrypoint and ignores additional named exports, so this has no runtime
-// effect on the deployed Worker.
+// Exported for unit tests only. Local workerd reads every named export of this
+// module as a possible entrypoint and refuses a non-function, so only functions
+// are exported here: shared values live in limits.js.
 export {
   normalizeText,
   normalizeLanguages,
@@ -786,7 +829,5 @@ export {
   isHeatmapSvg,
   themeHeatmap,
   parseHeatmapDays,
-  buildHeatmapUpstreamUrl,
-  GITHUB_USERNAME_RE,
-  RATE_LIMIT_MAX_REQUESTS
+  buildHeatmapUpstreamUrl
 };

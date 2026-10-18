@@ -1,55 +1,45 @@
 import React from 'react';
+import { SCORE_CONFIG, MODEL_VERSION } from '../model/config.js';
+import ScoreExplainer from '../components/ScoreExplainer';
+import {
+  SCORE_ELIGIBILITY,
+  WORK_POINTS,
+  COLLABORATION_POINTS,
+  APPRECIATION_POINTS
+} from '../utils/score-explainer.js';
 
 const REPO_COMMIT_BASE = 'https://github.com/Sudo-Ali-Dev/Rankistan/commit';
 const CONFIG_URL = 'https://github.com/Sudo-Ali-Dev/Rankistan/blob/main/score-config.json';
-const SCORING_VERSION = '2.0.0';
-const LAST_DOCUMENTED = 'May 2026';
+const DESIGN_URL = 'https://github.com/Sudo-Ali-Dev/Rankistan/blob/main/docs/scoring.md';
+
+// The current formula is read from the model's config. The timeline entries
+// below are history and keep the numbers they had at the time. This page is
+// about how a score is calculated, so changes to who is searched for or how
+// the board is stored belong elsewhere.
+const { SCALE, WINDOW_DAYS } = SCORE_CONFIG;
 
 const INTRO_BULLETS = [
   {
-    label: 'Open source only',
-    text: 'Stars come from your public repositories. Activity uses public Push, Pull Request, Issue, and Release events from the last 30 days.',
+    label: 'Only public repositories count',
+    text: `Your score looks at your activity in public repositories on GitHub in the last ${WINDOW_DAYS} days. Activity in private repositories is shown on your card but earns nothing, because nobody can check it.`,
   },
   {
-    label: 'What does not count',
-    text: 'Watching, starring, forking, and commenting on repos do not affect your score or contribution gates.',
+    label: 'What earns nothing',
+    text: 'Followers, the number of repositories you have, the age of your account, and stars on repositories you are not working on.',
   },
   {
-    label: 'Fairness',
-    text: 'Stars and followers are capped so fame metrics cannot drown out builders. Steady work across many days beats one-day bursts.',
+    label: 'Why it is fair',
+    text: 'Doing a lot in one day still counts as one day, so spamming does not help. To reach the top, other developers have to accept your open source contributions.',
   },
   {
-    label: 'Score vs rank',
-    text: 'Register shows an estimated score right away. Your official leaderboard rank updates after the next hourly batch sync.',
+    label: 'Check any score',
+    text: 'Every developer\'s file lists exactly what was counted, with links to GitHub. Register shows your score before you join.',
   },
-];
-
-const FORMULA_PLAIN_ENGLISH = [
-  'Stars, followers, and public repos are capped (250 stars, 500 followers, 200 repos) before weights are applied.',
-  'Activity points use diminishing returns per UTC calendar day—spamming the same event type in one day earns very little.',
-  'Accounts younger than 6 months receive half the base score (0.5× multiplier).',
 ];
 
 const CONSTANTS_ACROSS_ERAS = [
-  'Only Push, Pull Request, Issue, and Release events count toward activity.',
-  'Activity is scored over the last 30 days, grouped by UTC day, with a daily cap per event type.',
-  'The leaderboard may show a raw 30-day event count—that number can be higher than the capped activity points in your score.',
-  'Accounts under 6 months old get a 0.5× multiplier on the full base score.',
-];
-
-const BEHIND_THE_SCENES = [
-  {
-    text: 'All weights and caps live in one config file so the site and batch job stay in sync.',
-    commit: 'a5ec558',
-  },
-  {
-    text: 'Register previews your score with the same rules before you appear on the official board.',
-    commit: '219b54a',
-  },
-  {
-    text: 'Older leaderboard rows without per-type event data use a neutral average until the next batch refresh.',
-    commit: '842b9a6',
-  },
+  'Only activity in public repositories counts.',
+  `Activity is measured over the last ${WINDOW_DAYS} days.`,
 ];
 
 const EVOLUTION_ENTRIES = [
@@ -57,79 +47,115 @@ const EVOLUTION_ENTRIES = [
     id: 'v1-flat',
     date: '2026-03-21',
     title: 'Everything counted the same',
-    summary: 'One activity number for all event types in 30 days.',
+    summary: 'Every kind of activity earned the same points.',
     commit: 'a34ea46',
     formula: 'base = min(stars, 2000)×2 + events_30d×3 + followers×1 + public_repos×0.5',
     changes: [
-      'Your score combined stars, followers, public repo count, and a single 30-day activity total.',
-      'Every meaningful event (push, PR, issue, release) added the same amount—3 points each.',
-      'Star cap was 2,000 (up to 4,000 star points). New accounts under 6 months got half the score.',
+      'Your score added up stars, followers, the number of repositories you had, and your activity in the last 30 days.',
+      'Every push, pull request, issue or release earned the same 3 points.',
+      'Stars counted up to 2,000. Accounts younger than 6 months got half the score.',
     ],
     reasoning:
-      'This was easy to understand, but volume could beat quality—a push counted the same as a release, so busy accounts could climb without deeper contribution.',
+      'It was easy to understand, but doing more beat doing better. A small push counted as much as a release.',
   },
   {
     id: 'v2-per-type',
     date: '2026-05-05',
-    title: 'Stronger events count more',
-    summary: 'Releases and PRs worth more than pushes; still linear over 30 days.',
+    title: 'Bigger contributions count more',
+    summary: 'Releases and pull requests earned more than pushes.',
     commit: 'b93d39c',
     formula: 'activity = releases×5 + PRs×4 + pushes×2 + issues×1.5 (30d totals)',
     changes: [
-      'Activity split into four types: releases (5×), pull requests (4×), pushes (2×), issues (1.5×).',
-      'Your total was still the sum across the whole month—no per-day limit yet.',
-      'Profiles missing per-type data used a neutral blended estimate until refreshed.',
+      'Releases earned 5 points, pull requests 4, pushes 2 and issues 1.5.',
+      'Everything was still added up over the whole month, with no limit per day.',
     ],
     reasoning:
-      'Not all GitHub activity is equal—merging code and shipping releases matter more than light pushes. Linear totals still let someone flood one event type in a single day and rack up points.',
+      'Shipping a release matters more than a small push. But someone could still flood one kind of activity in a single day.',
   },
   {
     id: 'v3-star-cap',
     date: '2026-05-05',
-    title: 'Star cap (250)',
-    summary: 'Maximum 500 points from stars (250 × 2).',
+    title: 'Stars capped at 250',
+    summary: 'Stars could add at most 500 points.',
     commit: 'c763841',
     formula: 'max star contribution = 250 × 2 = 500 points',
     changes: [
-      'Only the first 250 stars count toward your score (was 2,000).',
-      'Huge popular repos no longer dominate the board on stars alone.',
+      'Only the first 250 stars counted, down from 2,000.',
+      'Very popular projects no longer won on stars alone.',
     ],
-    reasoning:
-      'Rankistan ranks builders with recent open-source work, not passive celebrity. The cap keeps star count from outweighing activity.',
+    reasoning: 'Rankistan ranks people who build, not people who are famous.',
   },
   {
     id: 'v4-follower-cap',
     date: '2026-05-06',
-    title: 'Follower cap (500)',
-    summary: 'Maximum 500 points from followers.',
+    title: 'Followers capped at 500',
+    summary: 'Followers could add at most 500 points.',
     commit: '3a40c9b',
     formula: 'max follower contribution = 500 × 1 = 500 points',
-    changes: [
-      'Follower count above 500 no longer adds extra score points.',
-    ],
-    reasoning:
-      'Social reach is not the same as open-source contribution. The follower cap mirrors the star cap so the board stays about engineering impact.',
+    changes: ['Followers above 500 no longer added points.'],
+    reasoning: 'Having followers is not the same as doing open source work.',
   },
   {
     id: 'v7-diminishing',
     date: '2026-05-23',
-    title: 'Daily limits and diminishing returns',
-    summary: 'Current rules: per-day curves and caps; burst spam earns little.',
+    title: 'Daily limits',
+    summary: 'Doing a lot in one day earned less and less.',
     commit: null,
-    formula:
-      'marginal(n) = base / log2(n+1) per type per UTC day; daily cap; sum over 30 days',
+    formula: 'marginal(n) = base / log2(n+1) per type per UTC day, daily cap, sum over 30 days',
     changes: [
-      'Activity is scored per UTC day, not as one big monthly pile.',
-      'Each extra event that day earns less (diminishing returns). Each type also has a daily point cap.',
-      'Push: up to 20 pushes counted per day, max 15 pts/day. Issue: 15. PR: 25. Release: 20.',
-      'Spreading work across the month earns more than dumping hundreds of events on one day.',
+      'Activity was scored day by day instead of as one total for the month.',
+      'Each extra event on the same day earned less than the one before, and each kind of activity had a daily limit.',
+      'Pushes could earn up to 15 points a day, issues 15, pull requests 25 and releases 20.',
     ],
     example:
-      'Example: 199 releases in a single day used to add ~995 activity points under linear scoring. Under current rules that day caps at about 20 release points—steady contributors are not beaten by release farming.',
+      'One account made 199 releases in a single day. Before, that was worth about 995 points. With daily limits it was worth about 20.',
+    reasoning: 'Steady work across the month should beat a burst on one day.',
+  },
+  {
+    id: 'v10-contributions',
+    date: '2026-10-16',
+    title: 'Scoring v3, ranked by real work',
+    summary: 'Every score changed. You now earn points for the days you are active and for open source contributions other developers accept.',
+    commit: '343de1b',
+    formula: 'score = active days (up to 500) + open source contributions (up to 400) + stars (up to 100)',
+    changes: [
+      'Active days, up to 500 points. Every day you are active in public repositories in the last 30 counts once. A hundred commits on one day count the same as one.',
+      'Open source contributions, up to 400 points. You earn them when another developer merges your pull request into their open source project, when you review another developer\'s pull request, or when you merge another developer\'s pull request into your own repository.',
+      'Stars, up to 100 points. Stars on your own repository, but only one you worked on this month and only from 10 stars up.',
+      'Followers, the number of repositories you have and the age of your account no longer earn points. New accounts are no longer cut in half.',
+      'Work that can be faked does not count. That means commits a bot made in your name, commits with impossible dates, and repositories where a script commits for you.',
+      'Your whole month is now read, not just your last 200 events, so busy developers are measured fairly.',
+      'Equal scores share the same rank.',
+    ],
+    example:
+      'One account made over a million commits in a month, almost all of them on one day. Under version 3 each of those days counts once, like any other active day. Only 3 of the old top 50 are still in the top 50, because stars and followers no longer decide the order.',
     reasoning:
-      'Linear monthly totals still rewarded gaming—mass releases or push spam in one day. Daily caps and diminishing returns reward consistent public work and limit burst farming.',
+      'Version 2 promised to rank active developers, but stars and followers decided who was on top. Version 3 ranks people by how active they are and by the open source contributions other developers accept.',
+  },
+  {
+    id: 'v11-review-panel',
+    date: '2026-10-16',
+    title: 'Scoring v3.1, harder to game',
+    summary: 'Six independent checks of v3 against the real board found a few things too easy. They were fixed the same day.',
+    commit: null,
+    formula: 'score = active days (up to 500) + open source contributions (up to 400) + stars (up to 100)',
+    changes: [
+      'Each further project or person counts a little less than the one before. Many one-line fixes spread over many projects no longer beat deep work in one project.',
+      'One person can only give you so much. A friend who merges your pull requests, whose pull requests you review and who sends pull requests to your repository counts once, not three times.',
+      'A review by someone with no role in the project counts as if the project had no stars, so a quick review cannot borrow a famous project\'s standing.',
+      'If most of your pull requests to other projects are closed without being merged, your open source points shrink in proportion. Closing your own pull requests at work no longer counts against you.',
+      'A pull request you merged yourself now counts when another developer approved it first, the way most companies work.',
+      'Commits made by a bot named like "Repo Health Bot" are caught, gh-pages commits are checked too, and commits GitHub counts that are missing from the repository no longer count.',
+      'Recent days still count more, now by the same small step each day, which makes exact ties rare.',
+    ],
+    example:
+      'Measured on the whole board, 9 of the top 10 and 46 of the top 50 stay. A developer with 66 large pull requests merged into one project moves from 9th to 5th, and one with 62 small fixes across 52 projects from 8th to 13th. Developers whose colleagues approved their pull requests move up, one from 70th to 23rd. Exact ties fall from 392 rows to 33.',
+    reasoning:
+      'The checks agreed that v3 was the right idea and much fairer than v2, but thirty quick reviews of strangers\' pull requests could reach the top of the board, and one friend could add hundreds of points. Each fix closes one of those without costing honest developers.',
   },
 ];
+
+const LAST_DOCUMENTED = EVOLUTION_ENTRIES[EVOLUTION_ENTRIES.length - 1].date;
 
 export default function Evolution() {
   return (
@@ -143,8 +169,8 @@ export default function Evolution() {
             <span className="text-primary font-normal tracking-normal">Evolution</span>
           </h1>
           <p className="font-body text-sm sm:text-base text-outline max-w-2xl leading-relaxed">
-            How Rankistan calculates your score—and why the rules changed over time to reward steady
-            open-source work, not bursts or fame metrics.
+            How your score is calculated today, and how the rules changed over time to reward steady
+            activity and open source contributions, not bursts or fame.
           </p>
         </div>
 
@@ -158,8 +184,8 @@ export default function Evolution() {
           <ul className="space-y-3">
             {INTRO_BULLETS.map(({ label, text }) => (
               <li key={label} className="font-body text-xs sm:text-sm text-outline leading-relaxed">
-                <span className="text-on-surface font-medium">{label}</span>
-                <span className="text-outline"> — {text}</span>
+                <span className="text-on-surface font-medium">{label}.</span>
+                <span className="text-outline"> {text}</span>
               </li>
             ))}
           </ul>
@@ -171,23 +197,21 @@ export default function Evolution() {
             <span className="font-mono text-[10px] text-tertiary uppercase tracking-widest">Current_Formula</span>
           </div>
           <div className="overflow-x-auto bg-surface-container-low border border-outline-variant p-3 sm:p-5 mb-4 font-mono text-xs sm:text-sm leading-relaxed">
-            <div className="text-primary">
-              base_score = (min(stars, 250) × 2) + activity_score + (min(followers, 500) × 1) + (min(public_repos, 200) × 0.5)
-            </div>
+            <div className="text-primary">score = active days + open source contributions + stars</div>
             <div className="text-tertiary mt-2">
-              final_score = round(base_score × (account_age &lt; 6mo ? 0.5 : 1.0))
+              up to {WORK_POINTS} + up to {COLLABORATION_POINTS} + up to {APPRECIATION_POINTS} = {SCALE.toLocaleString('en-US')} points
             </div>
             <div className="text-outline mt-3 text-[11px]">
-              activity_score = Σ daily min(cap, Σ base / log2(n+1)) over 30d, per type, UTC days
+              The exact formula, with every rule and the reason for it, is in{' '}
+              <a href={DESIGN_URL} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
+                docs/scoring.md
+              </a>
             </div>
           </div>
-          <div className="mb-4 space-y-2">
-            {FORMULA_PLAIN_ENGLISH.map((line) => (
-              <p key={line} className="font-body text-xs sm:text-sm text-on-surface-variant leading-relaxed">
-                {line}
-              </p>
-            ))}
+          <div className="mb-4">
+            <ScoreExplainer />
           </div>
+          <p className="mb-4 font-body text-xs sm:text-sm text-on-surface-variant leading-relaxed">{SCORE_ELIGIBILITY}</p>
           <ul className="space-y-2 border-t border-outline-variant/50 pt-4">
             {CONSTANTS_ACROSS_ERAS.map((line) => (
               <li key={line} className="font-body text-xs text-outline leading-relaxed flex gap-2">
@@ -301,30 +325,9 @@ export default function Evolution() {
         </ol>
 
         <footer className="mt-8 sm:mt-12 space-y-6">
-          <div className="p-4 sm:p-6 border border-outline-variant/50 bg-surface-container-low">
-            <span className="font-mono text-[10px] text-outline uppercase tracking-widest block mb-3">
-              Behind the scenes
-            </span>
-            <ul className="space-y-3">
-              {BEHIND_THE_SCENES.map(({ text, commit }) => (
-                <li key={commit} className="font-body text-xs sm:text-sm text-outline leading-relaxed flex flex-wrap items-baseline gap-2">
-                  <span>{text}</span>
-                  <a
-                    href={`${REPO_COMMIT_BASE}/${commit}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="font-mono text-[10px] text-primary hover:underline shrink-0"
-                  >
-                    {commit}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </div>
-
           <div className="p-4 border border-outline-variant/50 bg-surface-container-low font-mono text-[10px] text-outline uppercase tracking-widest leading-relaxed">
             <p>
-              Scoring version: {SCORING_VERSION} · Last documented: {LAST_DOCUMENTED}
+              Scoring version: {MODEL_VERSION} · Last documented: {LAST_DOCUMENTED}
             </p>
             <p className="mt-2 normal-case tracking-normal font-body text-xs">
               Live weights:{' '}
